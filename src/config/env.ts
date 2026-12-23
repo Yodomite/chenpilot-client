@@ -1,4 +1,5 @@
 // Environment configuration for ChenPilot client
+import { CLIENT_VERSION } from './version';
 
 /**
  * Every NEXT_PUBLIC_* value is included in browser bundles and must be
@@ -16,6 +17,7 @@ export const PUBLIC_ENV_KEYS = [
   'NEXT_PUBLIC_ENABLE_REAL_TIME_UPDATES',
   'NEXT_PUBLIC_ENABLE_AGENT_STREAMING',
   'NEXT_PUBLIC_LOG_LEVEL',
+  'NEXT_PUBLIC_REQUEST_TIMING_ENABLED',
   'NEXT_PUBLIC_ENABLE_AGENT_LOGGING',
   'NEXT_PUBLIC_LOG_AGENT_CONTENT',
   'NEXT_PUBLIC_SOCKET_URL',
@@ -167,7 +169,7 @@ export const env = {
 
   // Application Configuration
   APP_NAME: process.env.NEXT_PUBLIC_APP_NAME || 'ChenPilot',
-  APP_VERSION: process.env.NEXT_PUBLIC_APP_VERSION || '1.0.0',
+  APP_VERSION: CLIENT_VERSION,
   STELLAR_NETWORK: process.env.NEXT_PUBLIC_STELLAR_NETWORK || '',
 
   // Environment

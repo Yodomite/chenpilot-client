@@ -10,6 +10,10 @@ import {
   extractCorrelationId,
 } from "../utils/logger";
 import {
+  assertNotAborted,
+  isCancellationError,
+} from "../utils/agentCancellation";
+import {
   AgentQueryRequest,
   AgentQueryResponse,
   AgentStatus,
@@ -25,6 +29,7 @@ import {
   AgentActionStatus
 } from '@/types/agent';
 import agentConfig from '@/config/agent';
+import { CLIENT_VERSION } from '@/config/version';
 import {
   SseParser,
   StreamTextAccumulator,
@@ -37,13 +42,12 @@ export interface AgentStreamOptions {
   onDelta?: (text: string) => void;
   /** Aborting cancels the request and stops further `onDelta` calls. */
   signal?: AbortSignal;
+  /** Called with a sanitized tool category and status while the agent works (#679). */
+  onToolActivity?: (activity: ToolActivityItem) => void;
 }
 
-const isAbortError = (error: unknown): boolean =>
-  (error as { name?: string } | null)?.name === 'AbortError' ||
-  (error as { name?: string } | null)?.name === 'CanceledError';
-
 import { parseAgentEnvelope, protocolErrorResult } from './agentEnvelope';
+import type { ToolActivityItem } from '@/utils/toolActivity';
 
 interface TimedResult {
   ok: boolean;
@@ -431,20 +435,6 @@ class AgentService {
    * or null when nothing answered.
    */
   async healthCheck(): Promise<AgentHealthCheck> {
-    try {
-      // Since the experimental backend doesn't have a /health endpoint,
-      // we'll try to make a simple request to test connectivity
-      // We'll use a HEAD request to avoid authentication issues
-      await this.api.request({
-        method: 'HEAD',
-        url: '/',
-        timeout: 5000
-      });
-      
-      this.isConnected = true;
-    } catch {
-      this.isConnected = false;
-    }
     const timestamp = () => new Date().toISOString();
     const finish = (result: AgentHealthCheck): AgentHealthCheck => {
       this.isConnected = result.status !== 'unhealthy';
@@ -464,7 +454,7 @@ class AgentService {
         healthEndpointSupported: true,
         responseTimeMs: health.elapsedMs,
         services: {
-          agent: { status: status === 'healthy' ? 'up' : status === 'degraded' ? 'degraded' : 'down', responseTime: health.elapsedMs },
+          agent: { status: status === 'healthy' ? 'up' : status === 'degraded' ? 'degraded' : 'down', responseTime: health.elapsedMs ?? undefined },
         },
       });
     }
@@ -479,7 +469,7 @@ class AgentService {
           probe: 'connectivity',
           healthEndpointSupported: false,
           responseTimeMs: probe.elapsedMs,
-          services: { agent: { status: 'up', responseTime: probe.elapsedMs } },
+          services: { agent: { status: 'up', responseTime: probe.elapsedMs ?? undefined } },
         });
       }
       return finish(outage(timestamp(), 'connectivity', false, probe));
@@ -496,7 +486,7 @@ class AgentService {
         healthEndpointSupported: true,
         responseTimeMs: health.elapsedMs,
         reason: status === 'unhealthy' ? 'server_error' : undefined,
-        services: { agent: { status: status === 'degraded' ? 'degraded' : 'down', responseTime: health.elapsedMs } },
+        services: { agent: { status: status === 'degraded' ? 'degraded' : 'down', responseTime: health.elapsedMs ?? undefined } },
       });
     }
 
@@ -540,6 +530,7 @@ class AgentService {
     return {
       isOnline: health ? health.status !== 'unhealthy' : false,
       health,
+      clientVersion: CLIENT_VERSION,
       ...metrics,
     };
   }
@@ -612,6 +603,8 @@ class AgentService {
    * ```
    */
   async queryAgent(request: AgentQueryRequest, options?: { signal?: AbortSignal }): Promise<AgentQueryResponse> {
+    // A caller that cancelled before dispatch must not trigger any client work (#543).
+    assertNotAborted(options?.signal);
     // The correlation id doubles as the client request id the backend can report status for (#274).
     const correlationId = request.clientRequestId ?? generateCorrelationId('agent_query');
     const stateChanging = isStateChangingQuery(request.query);
@@ -631,6 +624,9 @@ class AgentService {
           headers: { [CORRELATION_ID_HEADER]: correlationId },
         }
       );
+
+      // Do not turn a response that arrived after cancellation into a success.
+      assertNotAborted(options?.signal);
 
       logger.debug(
         '[AgentService] Query response:',
@@ -676,11 +672,7 @@ class AgentService {
         response?: { data?: { message?: string } };
       };
       // A user-cancelled request (Stop button / navigation) propagates as an abort, not a failure
-      if (
-        axiosError.code === 'ERR_CANCELED' ||
-        axiosError.name === 'CanceledError' ||
-        axiosError.name === 'AbortError'
-      ) {
+      if (isCancellationError(error) || options?.signal?.aborted) {
         throw error;
       }
 
@@ -753,10 +745,12 @@ class AgentService {
     } catch (error) {
       if (error instanceof StreamingUnsupportedError) {
         this.streamingSupported = false;
+        // A cancelled caller must never be silently replayed through the fallback.
+        assertNotAborted(options.signal);
         logger.debug('[AgentService] Streaming unsupported, falling back to /query');
         return this.queryAgent(request, { signal: options.signal });
       }
-      if (isAbortError(error) || options.signal?.aborted) {
+      if (isCancellationError(error) || options.signal?.aborted) {
         throw error;
       }
       logger.error('[AgentService] Stream failed:', describeAgentError(error));
@@ -786,7 +780,7 @@ class AgentService {
    * @throws {StreamingUnsupportedError} When the endpoint is missing (404/405/501) or does not answer with SSE.
    */
   async streamQuery(request: AgentQueryRequest, options: AgentStreamOptions = {}): Promise<AgentQueryResponse> {
-    const { onDelta, signal } = options;
+    const { onDelta, onToolActivity, signal } = options;
     const response = await fetch(`${this.baseURL.replace(/\/$/, '')}/query/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
@@ -810,15 +804,17 @@ class AgentService {
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (signal?.aborted) {
-          throw new DOMException('The operation was aborted.', 'AbortError');
-        }
+        assertNotAborted(signal);
         const chunk = done ? decoder.decode() : decoder.decode(value, { stream: true });
         for (const message of parser.push(done ? `${chunk}\n\n` : chunk)) {
           const event = toStreamEvent(message);
           if (!event) continue;
           if (event.type === 'delta') {
+            assertNotAborted(signal);
             if (text.apply(event)) onDelta?.(text.value);
+          } else if (event.type === 'tool') {
+            assertNotAborted(signal);
+            onToolActivity?.(event.activity);
           } else if (event.type === 'final') {
             return { result: event.result };
           } else {

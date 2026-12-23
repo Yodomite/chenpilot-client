@@ -1,5 +1,8 @@
 import apiService, { singleFlight } from './api';
 import type { ApiResponse } from '@/types';
+import { translateNotification, type Language } from '@/lib/i18n/i18n';
+import { createPasskeyCredential, getPasskeyCredential, serializePasskeyCredential, type PasskeyChallengeOptions } from '@/utils/passkey';
+import type { LoginResponse } from '@/types';
 
 const REAUTHENTICATION_WINDOW_MS = 5 * 60 * 1000;
 
@@ -40,6 +43,9 @@ export interface NormalizedAuthError {
   message: string;
   fieldErrors: Record<string, string>;
   status?: number;
+  retryable?: boolean;
+  correlationId?: string;
+  code?: string;
 }
 
 // Fallback for the #258 field-error normalizer; distinct from the privacy-safe GENERIC_AUTH_ERROR
@@ -88,21 +94,32 @@ export function normalizeAuthError(
 ): NormalizedAuthError {
   const e = error as {
     message?: string;
-    response?: { status?: number; data?: unknown };
+    code?: string;
+    response?: { status?: number; data?: unknown; headers?: unknown };
   } | null | undefined;
   const data = (e?.response?.data ?? undefined) as
-    | { message?: unknown; error?: unknown; errors?: unknown; details?: unknown }
+    | { message?: unknown; error?: unknown; errors?: unknown; details?: unknown; code?: unknown }
     | undefined;
   const status = e?.response?.status;
+  const correlationId = extractCorrelationId(error);
+  const code = (typeof data?.code === 'string' ? data.code : undefined) ?? e?.code;
+  const retryable =
+    status === 429 ||
+    status === 503 ||
+    (status === undefined && Boolean(e?.message && /network|econnrefused|timeout|failed to fetch/i.test(e.message)))
+      ? true
+      : status !== undefined && status >= 400 && status < 500
+        ? false
+        : undefined;
 
   const fieldErrors: Record<string, string> = {};
   const unmatched: string[] = [];
   const add = (rawField: unknown, rawMessage: unknown) => {
-    const message = firstMessage(rawMessage);
-    if (!message) return;
+    const raw = firstMessage(rawMessage);
+    if (!raw) return;
     const name = typeof rawField === 'string' ? rawField.split('.').pop() ?? rawField : '';
     const field = FIELD_ALIASES[name] ?? name;
-    const safe = redact(message, secrets);
+    const safe = redactServerInternals(redact(raw, secrets));
     if (field && fields.includes(field)) {
       fieldErrors[field] ??= safe;
     } else {
@@ -123,16 +140,21 @@ export function normalizeAuthError(
 
   const serverMessage = firstMessage(data?.message) ?? firstMessage(data?.error);
   let message: string;
-  if (serverMessage) message = redact(serverMessage, secrets);
+  if (serverMessage) message = redactServerInternals(redact(serverMessage, secrets));
   else if (unmatched.length) message = unmatched[0];
   else if (Object.keys(fieldErrors).length) message = 'Please correct the highlighted fields.';
   else if (status === undefined && e?.message && /network/i.test(e.message)) {
     message = "Can't reach the server. Check your connection and try again.";
   } else if (typeof (error as { message?: unknown })?.message === 'string' && !e?.response) {
-    message = redact((error as { message: string }).message, secrets) || GENERIC_FORM_ERROR;
+    message = redactServerInternals(redact((error as { message: string }).message, secrets)) || GENERIC_FORM_ERROR;
   } else message = GENERIC_FORM_ERROR;
 
-  return { message, fieldErrors, status };
+  const ret: NormalizedAuthError = { message, fieldErrors };
+  if (status !== undefined) ret.status = status;
+  if (retryable === true) ret.retryable = true;
+  if (correlationId !== undefined) ret.correlationId = correlationId;
+  if (code !== undefined) ret.code = code;
+  return ret;
 }
 
 /** Type guard for an already-normalized error (e.g. a thunk's `rejectWithValue` payload). */
@@ -296,7 +318,7 @@ export async function withRecentAuth<T>(
  * such as state persistence in local browser storage and session destruction.
  */
 /** Raw failure detail for internal logs only; never shown to the user. */
-function describeRawAuthError(error: unknown): string {
+export function describeRawAuthError(error: unknown): string {
   if (typeof error === 'string') return error;
   const e = error as { message?: string; response?: { status?: number; data?: { message?: unknown } } } | null | undefined;
   const parts = [
@@ -315,15 +337,15 @@ class AuthService {
    * password, unknown user, 401 and network errors, becomes `GENERIC_AUTH_ERROR`. The raw reason
    * is logged internally only. See docs/API_CONTRACT.md "Privacy-Safe Authentication Errors".
    */
-  normalizeLoginError(error: unknown): string {
+  normalizeLoginError(error: unknown, lang?: Language): string {
     console.error('[auth] login error (internal):', describeRawAuthError(error));
-    return GENERIC_AUTH_ERROR;
+    return lang ? translateNotification(lang, GENERIC_AUTH_ERROR) : GENERIC_AUTH_ERROR;
   }
 
   /** Privacy-safe registration error: every failure becomes `GENERIC_REGISTER_ERROR`. */
-  normalizeRegisterError(error: unknown): string {
+  normalizeRegisterError(error: unknown, lang?: Language): string {
     console.error('[auth] register error (internal):', describeRawAuthError(error));
-    return GENERIC_REGISTER_ERROR;
+    return lang ? translateNotification(lang, GENERIC_REGISTER_ERROR) : GENERIC_REGISTER_ERROR;
   }
 
   /**
@@ -338,8 +360,12 @@ class AuthService {
     }
 
     this.clearRecentAuthentication();
-    await apiService.reauthenticate(email, password);
-    this.recentAuthenticationAt = Date.now();
+    try {
+      await apiService.reauthenticate(email, password);
+      this.recentAuthenticationAt = Date.now();
+    } catch (error) {
+      throw normalizeApiError(error, 'Re-authentication failed');
+    }
   }
 
   /**
@@ -376,7 +402,15 @@ class AuthService {
   }
 
   async resetPassword(token: string, password: string): Promise<ApiResponse<{ message: string }>> {
-    return apiService.resetPassword(token, password);
+    if (!token.trim()) {
+      throw new Error('A password reset token is required');
+    }
+
+    const response = await apiService.resetPassword(token, password);
+    if (!response || !('success' in response) || !response.success) {
+      throw new Error('Password reset was not confirmed by the server');
+    }
+    return response;
   }
 
   async signOutAllOtherDevices(): Promise<{ currentSessionRevoked: boolean }> {
@@ -473,6 +507,32 @@ class AuthService {
         supported: false,
       };
     }
+  }
+
+  async registerPasskey(email: string): Promise<{ registered: boolean }> {
+    const optionsResponse = await apiService.getPasskeyRegistrationOptions(email);
+    if (!optionsResponse.success || !optionsResponse.data) {
+      throw new Error(optionsResponse.message || 'Passkey registration is not supported by this account.');
+    }
+    const credential = await createPasskeyCredential(optionsResponse.data as PasskeyChallengeOptions);
+    const verifyResponse = await apiService.verifyPasskeyRegistration(email, serializePasskeyCredential(credential));
+    if (!verifyResponse.success || !verifyResponse.data?.registered) {
+      throw new Error(verifyResponse.message || 'The server could not register this passkey.');
+    }
+    return { registered: true };
+  }
+
+  async authenticateWithPasskey(email?: string): Promise<LoginResponse["data"]> {
+    const optionsResponse = await apiService.getPasskeyAuthenticationOptions(email);
+    if (!optionsResponse.success || !optionsResponse.data) {
+      throw new Error(optionsResponse.message || 'Passkey sign-in is not supported by this account.');
+    }
+    const credential = await getPasskeyCredential(optionsResponse.data as PasskeyChallengeOptions);
+    const verifyResponse = await apiService.verifyPasskeyAuthentication(serializePasskeyCredential(credential), email);
+    if (!verifyResponse.success || !verifyResponse.data) {
+      throw new Error(verifyResponse.message || 'Passkey sign-in was not accepted.');
+    }
+    return verifyResponse.data;
   }
 
   /**
@@ -576,4 +636,4 @@ export const authService = new AuthService();
 export default authService;
 
 // Exported for unit tests only — not part of the public API surface.
-export { GENERIC_AUTH_ERROR, GENERIC_REGISTER_ERROR, ACCOUNT_EXISTENCE_PATTERNS };
+export { GENERIC_AUTH_ERROR, GENERIC_REGISTER_ERROR, GENERIC_FORM_ERROR, ACCOUNT_EXISTENCE_PATTERNS };

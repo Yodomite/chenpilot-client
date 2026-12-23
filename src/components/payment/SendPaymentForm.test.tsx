@@ -3,7 +3,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import SendPaymentForm from './SendPaymentForm';
 import { PaymentOutcomeUnknownError } from '@/utils/paymentOutcome';
-import toast from 'react-hot-toast';
 
 vi.mock('react-hot-toast', () => ({
   default: {
@@ -19,7 +18,7 @@ describe('#344 — SendPaymentForm Component & Conditional Memo UI', () => {
       id: 'contact-alice',
       name: 'Alice',
       address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-      tokenType: 'USDC',
+      tokenType: 'USDC' as const,
     },
   ];
 
@@ -85,8 +84,34 @@ describe('#344 — SendPaymentForm Component & Conditional Memo UI', () => {
     expect(screen.queryByPlaceholderText(/Enter memo/i)).not.toBeInTheDocument();
   });
 
-  it('validates and submits payment when valid data is provided', async () => {
+  it('focuses an invalid visible memo field and clears its error when memo is disabled', async () => {
     render(<SendPaymentForm onSubmit={mockOnSubmit} contacts={sampleContacts} />);
+
+    fireEvent.change(screen.getByLabelText(/Recipient Address/i), {
+      target: { value: sampleContacts[0].address },
+    });
+    fireEvent.change(screen.getByLabelText(/Amount/i), {
+      target: { value: '1' },
+    });
+    const memoTypeSelect = screen.getByLabelText(/Memo type/i);
+    fireEvent.change(memoTypeSelect, { target: { value: 'id' } });
+    fireEvent.change(screen.getByPlaceholderText('Enter numeric ID'), {
+      target: { value: 'not-a-number' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Review Payment|Send Payment/i }));
+
+    await waitFor(() => expect(memoTypeSelect).toHaveFocus());
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    fireEvent.change(memoTypeSelect, { target: { value: 'none' } });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/Enter memo/i)).not.toBeInTheDocument();
+  });
+
+  it('validates and submits payment when valid data is provided', async () => {
+    const refreshBalance = vi.fn().mockResolvedValue(undefined);
+    render(<SendPaymentForm onSubmit={mockOnSubmit} onBalanceRefresh={refreshBalance} contacts={sampleContacts} />);
 
     const addressInput = screen.getByLabelText(/Recipient Address/i);
     const amountInput = screen.getByLabelText(/Amount/i);
@@ -102,10 +127,13 @@ describe('#344 — SendPaymentForm Component & Conditional Memo UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Review Payment|Send Payment/i }));
 
+    expect(await screen.findByText(/Payment quote validity/i)).toBeInTheDocument();
+    expect(screen.getByText(/Expires in 5:00|Expires in 4:/)).toBeInTheDocument();
     const confirmButton = await screen.findByRole('button', { name: /Confirm and send/i });
     fireEvent.click(confirmButton);
 
     await waitFor(() => {
+      expect(refreshBalance).toHaveBeenCalledTimes(1);
       expect(mockOnSubmit).toHaveBeenCalledWith(
         expect.objectContaining({
           recipientAddress: validAddress,
@@ -117,6 +145,19 @@ describe('#344 — SendPaymentForm Component & Conditional Memo UI', () => {
         expect.any(String)
       );
     });
+  });
+
+  it('keeps a confirmed payment separate from a balance refresh failure', async () => {
+    const refreshBalance = vi.fn().mockRejectedValue(new Error("balance unavailable"));
+    render(<SendPaymentForm onSubmit={mockOnSubmit} onBalanceRefresh={refreshBalance} contacts={sampleContacts} />);
+
+    fireEvent.change(screen.getByLabelText(/Recipient Address/i), { target: { value: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" } });
+    fireEvent.change(screen.getByLabelText(/Amount/i), { target: { value: "1" } });
+    fireEvent.click(screen.getByRole("button", { name: /Review Payment|Send Payment/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm and send/i }));
+
+    expect(await screen.findByText(/Payment confirmed|Payment sent/i)).toBeInTheDocument();
+    expect(await screen.findByText(/balance could not be refreshed/i)).toBeInTheDocument();
   });
 
   it('shows validation errors when invalid amount and malformed memo are submitted', async () => {

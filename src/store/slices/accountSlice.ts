@@ -1,4 +1,3 @@
-
 import { createSlice, createAsyncThunk, PayloadAction } from "@reduxjs/toolkit";
 import {
   AccountStatus,
@@ -7,10 +6,34 @@ import {
   AccountState,
   Trustline,
   AddTrustlineRequest,
-  TransactionFilters,
 } from "@/types";
 import { horizonFetch } from "@/utils/horizonFetch";
 import apiService from "@/services/api";
+
+
+export interface TransactionFilters {
+  type: string;        // e.g., 'payment', 'swap', 'deposit'
+  asset: string;       // e.g., 'XLM', 'USDC'
+  direction: string;   // 'sent' | 'received' | 'all'
+  status: string;      // 'success' | 'pending' | 'failed' | 'all'
+  startDate: string;   // ISO string or YYYY-MM-DD
+  endDate: string;     // ISO string or YYYY-MM-DD
+  accountAddress: string;
+}
+
+type NetworkHealthStatus = "healthy" | "degraded" | "down" | "unknown";
+type AccountSyncState = "synced" | "syncing" | "desynced";
+
+const initialFilters: TransactionFilters = {
+  type: 'all',
+  asset: 'all',
+  direction: 'all',
+  status: 'all',
+  startDate: '',
+  endDate: '',
+  accountAddress: 'all',
+};
+
 import {
   mergeNewestTransactionHistory,
   mergeTransactionHistory,
@@ -29,8 +52,10 @@ export const initialFilters: TransactionFilters = {
   type: "all",
   asset: "all",
   direction: "all",
+  status: "all",
   startDate: "",
   endDate: "",
+  accountAddress: "all",
 };
 
 type NetworkHealthStatus = "healthy" | "degraded" | "down" | "unknown";
@@ -89,7 +114,12 @@ export const getAccountStatus = createAsyncThunk(
 );
 
 export const getBalance = createAsyncThunk("account/getBalance", async () => {
-  return "1000000000000000000";
+  return {
+    hasBalance: true,
+    balance: "1000",
+    required: "1",
+    nativeBalance: "1000",
+  } satisfies WalletBalance;
 });
 
 export const getStellarNetworkStatus = createAsyncThunk(
@@ -832,6 +862,7 @@ const accountSlice = createSlice({
       .addCase(getAccountTransactions.fulfilled, (state, action) => {
         state.transactions.isLoading = false;
         state.transactions.transactions = action.payload.transactions;
+        state.transactions.lastUpdatedAt = new Date().toISOString();
         state.transactions.error = null;
       })
       .addCase(getAccountTransactions.rejected, (state, action) => {
@@ -896,6 +927,7 @@ const accountSlice = createSlice({
       });
   },
 });
+
 
 export const {
   clearError,
