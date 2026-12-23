@@ -54,7 +54,12 @@ export default function ChatHistoryPage() {
   }
 
   return (
-    <ChatLayout>
+    <ChatLayout
+      breadcrumbs={[
+        { label: "Chat", href: "/chat" },
+        { label: "Chat History", current: true },
+      ]}
+    >
       <div className="h-full flex flex-col bg-gray-50 dark:bg-gray-900">
         <div ref={scrollRef} className="flex-1 overflow-auto">
           <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-6">

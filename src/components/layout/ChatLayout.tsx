@@ -22,6 +22,8 @@ import { ConversationExportMenu } from "@/components/chat/ConversationExportMenu
 import { DeleteConversationDialog } from "@/components/chat/DeleteConversationDialog";
 import { ThemeToggle } from "@/components/ui/ThemeToggle";
 import { Button } from "@/components/ui/Button";
+import { Breadcrumbs, BreadcrumbItem, getRouteBreadcrumbs } from "@/components/layout/Breadcrumbs";
+import { useChatSearch } from "@/hooks/useChatSearch";
 import toast from "react-hot-toast";
 import { X, Menu, PanelLeft, Plus, Bell } from "lucide-react";
 import { cn } from "@/utils/cn";
@@ -31,9 +33,10 @@ import { useChatSearch } from "@/hooks/useChatSearch";
 
 interface ChatLayoutProps {
   children: React.ReactNode;
+  breadcrumbs?: BreadcrumbItem[];
 }
 
-export function ChatLayout({ children }: ChatLayoutProps) {
+export function ChatLayout({ children, breadcrumbs }: ChatLayoutProps) {
   const router = useRouter();
   const pathname = usePathname();
   const dispatch = useAppDispatch();
@@ -113,6 +116,8 @@ export function ChatLayout({ children }: ChatLayoutProps) {
   );
   const notifications = useAppSelector((state) => state.ui.notifications) || [];
   const unreadCount = notifications.filter((n) => !n.read).length;
+
+  const resolvedBreadcrumbs = breadcrumbs ?? getRouteBreadcrumbs(pathname, currentConversation?.title);
 
   // Convert chat history object to array for display
   const chatHistoryList = React.useMemo(() => {
@@ -529,6 +534,22 @@ const handlePurgeChat = (conversationId: string) => {
                 {profileMenuItems.map((item) => {
                   const active = isNavItemActive(item.href);
 
+    <div className="border-t border-gray-700">
+      <button
+        onClick={handleLogout}
+        className="w-full flex items-center space-x-3 px-4 py-3 text-sm text-red-400 hover:bg-red-900/20 transition-all duration-200"
+      >
+        {/* Preserve the existing logout button contents here */}
+      </button>
+    </div>
+  </div>
+)}
+                      >
+                        <span>Sign Out</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
                   return (
                     <button
                       key={item.name}
@@ -569,6 +590,7 @@ const handlePurgeChat = (conversationId: string) => {
 
       {/* Main content */}
       <div className="min-h-0 flex-1 flex flex-col overflow-hidden">
+        <Breadcrumbs items={resolvedBreadcrumbs} />
         {/* Page content */}
         <main
           id="main-content"
